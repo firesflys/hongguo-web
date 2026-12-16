@@ -1279,6 +1279,161 @@ section("OTA GitHub 网页线路（API 403 限流兜底）");
 section("OTA 直接启动兜底");
 const indexSource = fs.readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
 ok(indexSource.includes('path.join(ROOT, "server", "start.mjs")'), "index.mjs 直接启动时转交 start.mjs");
+ok(indexSource.includes("updater.commitsReadyAt") && indexSource.includes("updater.markHealthy()") && indexSource.includes("updater.check({ force: true })"), "index.mjs 对新引导走 readyAt、对旧镜像 bootstrap 监听后立即确认生效并复查可用状态");
+{
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-cap-"));
+  const probe = createUpdater({ appRoot: tmp, dataDir: path.join(tmp, "data"), baseVersion: "0.17.3", logger: () => {}, restart: () => {}, fetchImpl: async () => { throw new Error("offline"); } });
+  eq(probe.commitsReadyAt, true, "新 updater 声明支持 readyAt 确认，供运行层区分旧 bootstrap");
+  await fsp.rm(tmp, { recursive: true, force: true });
+}
+section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
+
+{
+  const repo = "example/hongguo-web";
+  const official = "https://github.com/" + repo;
+  const alias = official + "/releases/latest/download/update-manifest.json";
+  const prefixes = ["https://gh-proxy.com/", "https://gh-proxy.org/", "https://ghproxy.imciel.com/"];
+  const nextSource = "console.log('new');";
+  const nextBuf = Buffer.from(nextSource);
+  const gz = buildTarGz([{ path: "web/app.js", data: nextBuf }], { mtime: 1700000000 });
+  const archiveName = "hongguo-web-patch-0.17.5.tar.gz";
+  const manifestBuf = Buffer.from(JSON.stringify({
+    schema: 1, app: "hongguo-web", version: "0.17.5", releasedAt: "2026-12-16T00:00:00Z",
+    archive: { name: archiveName, sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(nextBuf).digest("hex"), size: nextBuf.length }],
+  }));
+  const archiveUrl = official + "/releases/download/v0.17.5/" + archiveName;
+  const makeApp = async (tag) => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-mirror-" + tag + "-"));
+    const root = path.join(tmp, "app");
+    fs.mkdirSync(path.join(root, "web"), { recursive: true });
+    fs.writeFileSync(path.join(root, "web", "app.js"), "console.log('old');");
+    return { tmp, root };
+  };
+  const makeUpdater = (root, fetchImpl, env = {}) => createUpdater({
+    appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl,
+    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", ...env },
+  });
+
+  // 自动优选：官方网页失败、API 403。第一面镜像清单 502；第二面清单成功但归档校验失败；第三面归档成功。
+  {
+    const { tmp, root } = await makeApp("auto");
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === official + "/releases/latest") throw new Error("Connect Timeout Error");
+      if (url === "https://api.github.com/repos/" + repo + "/releases/latest") return new Response("{}", { status: 403 });
+      if (url === prefixes[0] + alias) return new Response("bad gateway", { status: 502 });
+      if (url === prefixes[1] + alias) return new Response(manifestBuf, { status: 200 });
+      if (url === archiveUrl) throw new Error("official archive timeout");
+      if (url === prefixes[0] + archiveUrl) return new Response(Buffer.alloc(gz.length, 0), { status: 200 });
+      if (url === prefixes[1] + archiveUrl) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl);
+    let checked = null; let failure = null;
+    try { checked = await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "官方双线路失败后公共镜像可完成检查与应用", failure && failure.message);
+    eq(checked && checked.latest && checked.latest.version, "0.17.5", "公共镜像读取到最新版本");
+    eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), nextSource, "公共镜像归档校验通过后写入新版本");
+    ok(calls.indexOf(archiveUrl) > 0 && calls.indexOf(prefixes[0] + archiveUrl) > calls.indexOf(archiveUrl) && calls.indexOf(prefixes[1] + archiveUrl) > calls.indexOf(prefixes[0] + archiveUrl), "官方归档优先，再依次尝试公共镜像");
+    ok(calls.includes(prefixes[0] + alias) && calls.includes(prefixes[1] + alias), "清单逐个回退公共镜像");
+    eq(updater.status().job.error, "", "回退成功后任务无残留错误");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // 镜像加速（未配自定义镜像）：不请求官方，直接使用内置公共镜像的 latest/download 别名。
+  {
+    const { tmp, root } = await makeApp("mirror");
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === prefixes[0] + alias) return new Response(manifestBuf, { status: 200 });
+      if (url === prefixes[0] + archiveUrl) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl);
+    updater.updateSettings({ line: "mirror" });
+    let failure = null;
+    try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "镜像加速仅用公共镜像完成更新", failure && failure.message);
+    ok(calls.length === 2 && calls[0] === prefixes[0] + alias && calls[1] === prefixes[0] + archiveUrl, "镜像加速清单与归档均不走官方");
+    ok(updater.status().mirror && updater.status().mirrorPublic, "默认启用公共镜像并在状态中可见");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // GitHub 直连：即使官方失败也不触碰任何代理；关闭公共镜像后自动优选同样不碰代理。
+  {
+    const { tmp, root } = await makeApp("strict");
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === official + "/releases/latest") throw new Error("Connect Timeout Error");
+      if (url === "https://api.github.com/repos/" + repo + "/releases/latest") return new Response("{}", { status: 403 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl);
+    updater.updateSettings({ line: "github" });
+    let error = null;
+    try { await updater.check({ force: true }); } catch (e) { error = e; }
+    ok(error && /网页线路也失败/.test(error.message) && /限流/.test(error.message), "GitHub 直连失败时保留官方双线路错误原因");
+    ok(calls.length === 2 && calls.every((url) => /^https:\/\/(github\.com|api\.github\.com)\//.test(url)), "GitHub 直连不尝试公共镜像");
+    const off = makeUpdater(root, fetchImpl, { UPDATE_PUBLIC_MIRRORS: "0" });
+    eq(off.status().mirror, false, "UPDATE_PUBLIC_MIRRORS=0 时镜像不可用");
+    calls.length = 0; error = null;
+    try { await off.check({ force: true }); } catch (e) { error = e; }
+    ok(error && !/公共镜像/.test(error.message) && calls.length === 2, "关闭公共镜像后自动优选不回退代理");
+    off.updateSettings({ line: "mirror" });
+    error = null;
+    try { await off.check({ force: true }); } catch (e) { error = e; }
+    ok(error && error.code === "UPDATE_NO_MIRROR", "关闭公共镜像且未配自定义镜像时镜像加速明确报错");
+    eq(calls.length, 2, "明确报错前不发起额外网络请求");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // 自建前缀镜像：官方清单给出 tag 后优先走自定义 {tag}/{asset}，不重复拼接归档名。
+  {
+    const { tmp, root } = await makeApp("custom-tag");
+    const customArchive = "https://mirror.example/v0.17.5/" + archiveName;
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === official + "/releases/latest") return new Response(null, { status: 302, headers: { location: official + "/releases/tag/v0.17.5" } });
+      if (url === official + "/releases/download/v0.17.5/update-manifest.json") return new Response(manifestBuf, { status: 200 });
+      if (url === archiveUrl) throw new Error("official archive unavailable");
+      if (url === customArchive) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl, { UPDATE_MIRROR_URL: "https://mirror.example/{tag}/{asset}", UPDATE_PUBLIC_MIRRORS: "0" });
+    let failure = null;
+    try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "自定义 {tag}/{asset} 镜像可用", failure && failure.message);
+    ok(calls.includes(customArchive) && !calls.some((url) => prefixes.some((prefix) => url.startsWith(prefix))), "自建镜像模板只拼一次资产名且不调用公共镜像");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+
+  // 自建 {url} 镜像 + 镜像加速：清单、归档都只走自建地址。
+  {
+    const { tmp, root } = await makeApp("custom-url");
+    const customAlias = "https://mirror.example/" + alias;
+    const customArchive = "https://mirror.example/" + archiveUrl;
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (url === customAlias) return new Response(manifestBuf, { status: 200 });
+      if (url === customArchive) return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + url);
+    };
+    const updater = makeUpdater(root, fetchImpl, { UPDATE_MIRROR_URL: "https://mirror.example/{url}", UPDATE_PUBLIC_MIRRORS: "0" });
+    updater.updateSettings({ line: "mirror" });
+    let failure = null;
+    try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
+    eq(failure, null, "自定义 {url} 镜像可独立完成清单与归档更新", failure && failure.message);
+    ok(calls.length === 2 && calls[0] === customAlias && calls[1] === customArchive, "镜像加速优先且仅使用自建镜像");
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
 section("下载模块接线");
 
 {
@@ -1476,6 +1631,27 @@ section("访问口令保护整站（issue #19）");
     const headerPage = await fetch(base + "/", { headers: { authorization: "Bearer s3cret" } });
     await headerPage.text();
     eq(headerPage.status, 200, "带 Authorization 头同样通过整站口令");
+
+    // issue #26/#29：整页导航带不上 Authorization 头，靠前端同步的 cookie 记住口令，
+    // 刷新/新标签页才不会被踢回登录页；API 仍不认 cookie。
+    const cookiePage = await fetch(base + "/", { headers: { cookie: "hg_access=s3cret" } });
+    const cookieHtml = await cookiePage.text();
+    eq(cookiePage.status, 200, "带前端同步的访问 cookie 刷新页面仍是 200");
+    ok(cookieHtml.includes("app.js"), "带 cookie 直接拿到应用壳（刷新不用再输口令）");
+    const cookieIndex = await fetch(base + "/index.html", { headers: { cookie: "hg_access=s3cret" } });
+    await cookieIndex.text();
+    eq(cookieIndex.status, 200, "index.html 同样认访问 cookie");
+    const cookieApi = await fetch(base + "/api/metrics", { headers: { cookie: "hg_access=s3cret" } });
+    const cookieApiBody = await cookieApi.json();
+    eq(cookieApi.status, 401, "API 不认 cookie，仍必须带 Authorization 或 ?at=");
+    eq(cookieApiBody.code, "TOKEN_REQUIRED", "只带 cookie 调接口仍是 TOKEN_REQUIRED");
+    const badCookie = await fetch(base + "/", { headers: { cookie: "hg_access=wrong" } });
+    const badCookieHtml = await badCookie.text();
+    eq(badCookie.status, 401, "错误的访问 cookie 仍被拦下");
+    ok(badCookieHtml.includes("visibilitychange"), "登录页会在其它标签页登录后自动探测并恢复");
+    const gateAppSrc = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+    ok(gateAppSrc.includes("syncAccessCookie(fromQuery)"), "app.js 读取 ?at= 口令后写入访问 cookie");
+    ok(gateAppSrc.includes("syncAccessCookie(tokenCache)"), "app.js 设置/清除口令时同步更新 cookie");
   } finally {
     await new Promise((resolve) => gateServer.close(resolve));
   }
@@ -1555,6 +1731,211 @@ section("OTA 运行文件清单");
 }
 
 // ------------------------------------------------------------------- 汇总
+
+section("OTA 重启确认与更新可用性（v0.17.3 回归）");
+
+{
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-boot-"));
+  const repo = "kid941005/hongguo-web";
+  const OLD = `console.log("old");`;
+  const NEW = `console.log("new");`;
+  const VERSION = "0.17.3";
+  const TAG = "v" + VERSION;
+  const BASE = "0.15.0";
+  const STATE_PATH = (ctx) => path.join(ctx.dataDir, "updates", "state.json");
+  const PENDING_PATH = (ctx) => path.join(ctx.dataDir, "updates", "pending.json");
+  // 最小运行目录：运行层与只读出厂层各有一份旧页面，数据目录独立。
+  const makeApp = (name) => {
+    const ctx = { root: path.join(tmp, name), dataDir: path.join(tmp, name, "data"), appRoot: path.join(tmp, name, "app"), factoryDir: path.join(tmp, name, "factory") };
+    for (const base of [ctx.appRoot, ctx.factoryDir]) {
+      fs.mkdirSync(path.join(base, "web"), { recursive: true });
+      fs.writeFileSync(path.join(base, "web", "index.html"), "<!doctype html><title>fixture</title>");
+      fs.writeFileSync(path.join(base, "web", "app.js"), OLD);
+    }
+    return ctx;
+  };
+  const makeUpdater = (ctx, logs, fetchImpl) => createUpdater({
+    appRoot: ctx.appRoot,
+    dataDir: ctx.dataDir,
+    baseVersion: BASE,
+    logger: (line) => logs.push(line),
+    env: { UPDATE_REPO: repo, UPDATE_FACTORY_DIR: ctx.factoryDir, UPDATE_HEALTHY_DELAY_SECONDS: "3", UPDATE_RESTART: "0" },
+    restart: () => {},
+    fetchImpl: fetchImpl || (async (url) => { throw new Error("unexpected url " + String(url)); }),
+  });
+  const makePatchFetch = () => {
+    const host = "https://github.com/" + repo;
+    const newBuf = Buffer.from(NEW);
+    const gz = buildTarGz([{ path: "web/app.js", data: newBuf }], { mtime: 1700000000 });
+    const manifest = {
+      schema: 1, app: "hongguo-web", version: VERSION, releasedAt: "2026-12-16T00:00:00Z",
+      archive: { name: "patch.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+      files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(newBuf).digest("hex"), size: newBuf.length }],
+    };
+    const manifestBuf = Buffer.from(JSON.stringify(manifest));
+    return async (url) => {
+      const u = String(url);
+      if (u === host + "/releases/latest") return new Response(null, { status: 302, headers: { location: host + "/releases/tag/" + TAG } });
+      if (u === host + "/releases/download/" + TAG + "/update-manifest.json") return new Response(manifestBuf, { status: 200 });
+      if (u === host + "/releases/download/" + TAG + "/patch.tar.gz") return new Response(gz, { status: 200 });
+      throw new Error("unexpected url " + u);
+    };
+  };
+
+  // A. 真实下载并应用补丁 → 首次监听写 readyAt → 观察窗口内再次重启：不得回滚。
+  {
+    const ctx = makeApp("second-boot");
+    const logs = [];
+    const fetchImpl = makePatchFetch();
+    const first = makeUpdater(ctx, logs, fetchImpl);
+    const checked = await first.check({ force: true });
+    ok(checked.available && checked.latest.version === VERSION, "OTA 回归：检查发现新补丁");
+    const applied = await first.applyNow();
+    eq(applied.version, VERSION, "OTA 回归：补丁下载校验并应用");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), NEW, "OTA 回归：运行层写入新文件");
+    eq(first.status().pending && first.status().pending.version, VERSION, "OTA 回归：应用后进入待重启确认");
+    first.stopScheduler();
+
+    const boot1 = makeUpdater(ctx, logs, fetchImpl);
+    const r1 = await boot1.preflight();
+    eq(r1.pending, true, "OTA 回归：补丁后首次启动保持待确认");
+    eq(boot1.effectiveVersion(), VERSION, "OTA 回归：首次启动加载新版本");
+    eq(boot1.status().pending && boot1.status().pending.boots, 1, "OTA 回归：首次启动计入第 1 次引导");
+    boot1.ready();
+    const savedPending = JSON.parse(fs.readFileSync(PENDING_PATH(ctx), "utf8"));
+    ok(Number(savedPending.readyAt) > 0, "OTA 回归：监听成功后立即持久化 readyAt");
+    eq(boot1.status().applied.length, 0, "OTA 回归：观察窗口未到不提前记为生效");
+    ok(logs.some((line) => line.includes(`"event":"ota_boot_ready"`)), "OTA 回归：日志记录监听成功");
+    boot1.stopScheduler(); // 模拟观察窗口内进程被再次重启
+
+    const boot2 = makeUpdater(ctx, logs, fetchImpl);
+    const r2 = await boot2.preflight();
+    eq(r2.pending, false, "OTA 回归：已监听成功后的再次启动不再挂起");
+    eq(r2.version, VERSION, "OTA 回归：再次启动确认新版本");
+    ok(!r2.rolledBack, "OTA 回归：观察窗口内再次重启不触发回滚");
+    const st = boot2.status();
+    eq(st.version, VERSION, "OTA 回归：再次启动后版本仍是新版本");
+    eq(st.applied.length, 1, "OTA 回归：补丁记为生效");
+    eq(st.applied[0] && st.applied[0].version, VERSION, "OTA 回归：生效记录版本正确");
+    eq(st.pending, null, "OTA 回归：生效后清除 pending");
+    ok(!fs.existsSync(PENDING_PATH(ctx)), "OTA 回归：pending.json 已移除");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), NEW, "OTA 回归：补丁文件未被还原");
+    ok(logs.some((line) => line.includes(`"event":"ota_boot_already_ready"`)), "OTA 回归：日志记录复用已监听确认");
+    ok(logs.some((line) => line.includes(`"event":"ota_healthy"`) && line.includes(VERSION)), "OTA 回归：日志记录补丁生效");
+    eq(boot2.updateInfo().available, false, "OTA 回归：生效后不再提示同一版本可更新");
+    eq(boot2.status().latest && boot2.status().latest.available, false, "OTA 回归：状态接口最新包标记已更新");
+    const savedState = JSON.parse(fs.readFileSync(STATE_PATH(ctx), "utf8"));
+    eq(savedState.lastCheck && savedState.lastCheck.latest.available, false, "OTA 回归：持久化的可用标志同步为否");
+    let noUpdate = null;
+    try { await boot2.applyNow(); } catch (error) { noUpdate = error; }
+    ok(noUpdate && noUpdate.code === "UPDATE_NO_UPDATE", "OTA 回归：已生效版本再次应用被拒绝", noUpdate && (noUpdate.code + " " + noUpdate.message));
+    boot2.stopScheduler();
+  }
+
+  // B. 首次监听后不重启：观察窗口到期自动生效；手动回滚后应重新检测到可更新并可再次应用。
+  {
+    const ctx = makeApp("healthy-window");
+    const logs = [];
+    const fetchImpl = makePatchFetch();
+    const first = makeUpdater(ctx, logs, fetchImpl);
+    await first.check({ force: true });
+    await first.applyNow();
+    first.stopScheduler();
+    const boot = makeUpdater(ctx, logs, fetchImpl);
+    eq((await boot.preflight()).pending, true, "OTA 观察窗口：首次启动待确认");
+    boot.ready();
+    const readyState = boot.status();
+    eq(readyState.pending && readyState.pending.version, VERSION, "OTA 观察窗口：监听后仍在窗口内等待");
+    eq(readyState.applied.length, 0, "OTA 观察窗口：计时开始前尚未生效");
+    const deadline = Date.now() + 5500;
+    while (Date.now() < deadline && boot.status().applied.length === 0) await sleep(100);
+    const healthy = boot.status();
+    eq(healthy.applied.length, 1, "OTA 观察窗口：到期自动记为生效");
+    eq(healthy.applied[0] && healthy.applied[0].version, VERSION, "OTA 观察窗口：到期生效版本正确");
+    eq(healthy.pending, null, "OTA 观察窗口：到期清除待确认");
+    eq(healthy.version, VERSION, "OTA 观察窗口：到期后版本为新版本");
+    eq(boot.updateInfo().available, false, "OTA 观察窗口：到期后同一版本不再提示可更新");
+    eq(boot.job.phase, "idle", "OTA 观察窗口：到期后更新任务回到空闲");
+    boot.stopScheduler();
+
+    await boot.rollback();
+    const rolled = boot.status();
+    eq(rolled.version, BASE, "OTA 回滚：版本回到补丁前");
+    eq(rolled.applied.length, 0, "OTA 回滚：清除生效记录");
+    eq(boot.updateInfo().available, true, "OTA 回滚：重新提示新版本可更新");
+    eq(rolled.latest && rolled.latest.available, true, "OTA 回滚：状态接口恢复可用标志");
+    const rolledRaw = JSON.parse(fs.readFileSync(STATE_PATH(ctx), "utf8"));
+    eq(rolledRaw.lastCheck && rolledRaw.lastCheck.latest.available, true, "OTA 回滚：持久化的可用标志同步为是");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), OLD, "OTA 回滚：恢复旧文件");
+    const reapplied = await boot.applyNow();
+    eq(reapplied.version, VERSION, "OTA 回滚：可再次应用同一补丁");
+    eq(boot.status().pending && boot.status().pending.version, VERSION, "OTA 回滚：再次应用后等待重启确认");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), NEW, "OTA 回滚：再次应用写回新文件");
+    boot.stopScheduler();
+  }
+
+  // C. 监听成功前崩溃（无 readyAt）：第二次引导仍按原语义回滚。
+  {
+    const ctx = makeApp("crash-before-listen");
+    const logs = [];
+    const backupDir = path.join(ctx.dataDir, "updates", "backup", VERSION);
+    fs.mkdirSync(path.join(backupDir, "web"), { recursive: true });
+    fs.writeFileSync(path.join(backupDir, "web", "app.js"), OLD);
+    fs.writeFileSync(path.join(ctx.appRoot, "web", "app.js"), NEW);
+    fs.mkdirSync(path.dirname(PENDING_PATH(ctx)), { recursive: true });
+    fs.writeFileSync(PENDING_PATH(ctx), JSON.stringify({ version: VERSION, files: [{ path: "web/app.js", hadOriginal: true }], backupDir, boots: 0, startedAt: 1, tag: TAG, sha256: "" }));
+    fs.writeFileSync(STATE_PATH(ctx), JSON.stringify({ schema: 1, applied: [], lastCheck: { at: Date.now(), latest: { version: VERSION, available: true } } }));
+    const boot1 = makeUpdater(ctx, logs);
+    const r1 = await boot1.preflight();
+    eq(r1.pending, true, "OTA 启动失败：首次引导待确认");
+    const p1 = JSON.parse(fs.readFileSync(PENDING_PATH(ctx), "utf8"));
+    eq(p1.boots, 1, "OTA 启动失败：首次引导计数为 1");
+    ok(!p1.readyAt, "OTA 启动失败：未监听成功不写 readyAt");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), NEW, "OTA 启动失败：首次引导不回滚");
+    boot1.stopScheduler();
+    const boot2 = makeUpdater(ctx, logs);
+    const r2 = await boot2.preflight();
+    eq(r2.rolledBack, true, "OTA 启动失败：监听前崩溃的补丁在下次启动回滚");
+    const st = boot2.status();
+    eq(st.version, BASE, "OTA 启动失败：回滚后版本回到基线");
+    eq(st.applied.length, 0, "OTA 启动失败：回滚后无生效记录");
+    eq(st.pending, null, "OTA 启动失败：回滚后清除 pending");
+    eq(st.lastBoot && st.lastBoot.rolledBack, true, "OTA 启动失败：记录启动回滚状态");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), OLD, "OTA 启动失败：回滚恢复旧文件");
+    ok(!fs.existsSync(PENDING_PATH(ctx)), "OTA 启动失败：回滚后移除 pending.json");
+    eq(boot2.updateInfo().available, true, "OTA 启动失败：回滚后可重新检测到新版");
+    eq(st.latest && st.latest.available, true, "OTA 启动失败：回滚后状态接口可更新");
+    ok(logs.some((line) => line.includes(`"event":"ota_rollback_ok"`)), "OTA 启动失败：日志记录回滚");
+    boot2.stopScheduler();
+  }
+
+  // D. 恢复出厂后可用标志也应由当前生效版本派生。
+  {
+    const ctx = makeApp("factory-availability");
+    const logs = [];
+    const backupDir = path.join(ctx.dataDir, "updates", "backup", VERSION);
+    fs.writeFileSync(path.join(ctx.appRoot, "web", "app.js"), NEW);
+    fs.mkdirSync(path.dirname(STATE_PATH(ctx)), { recursive: true });
+    fs.writeFileSync(STATE_PATH(ctx), JSON.stringify({ schema: 1, applied: [{ version: VERSION, appliedAt: 1, files: [{ path: "web/app.js", hadOriginal: true }], backupDir, tag: TAG, sha256: "" }], lastCheck: { at: Date.now(), latest: { version: VERSION, available: false } } }));
+    const updater = makeUpdater(ctx, logs);
+    await updater.preflight();
+    eq(updater.status().version, VERSION, "OTA 恢复出厂：初始为已更新版本");
+    eq(updater.updateInfo().available, false, "OTA 恢复出厂：已更新时无可用更新");
+    await updater.restoreFactory("FACTORY_RESET");
+    const st = updater.status();
+    eq(st.version, BASE, "OTA 恢复出厂：版本回到基线");
+    eq(st.applied.length, 0, "OTA 恢复出厂：清除生效记录");
+    eq(updater.updateInfo().available, true, "OTA 恢复出厂：恢复后重新提示可更新");
+    eq(st.latest && st.latest.available, true, "OTA 恢复出厂：状态接口恢复可用标志");
+    const raw = JSON.parse(fs.readFileSync(STATE_PATH(ctx), "utf8"));
+    eq(raw.lastCheck && raw.lastCheck.latest.available, true, "OTA 恢复出厂：持久化可用标志同步为是");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), OLD, "OTA 恢复出厂：恢复出厂旧文件");
+    updater.stopScheduler();
+  }
+
+  await fsp.rm(tmp, { recursive: true, force: true });
+}
+
 
 console.log("");
 if (failures.length) {

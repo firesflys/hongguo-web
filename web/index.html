@@ -226,17 +226,17 @@
           <button id="btnOtaCheck" class="btn" type="button">检查在线更新</button>
           <button id="btnOtaApply" class="btn" type="button" disabled>立即应用</button>
         </div>
-        <p class="ota-hint">应用后服务会自动重启，期间播放会短暂中断（通常数秒）。若 20 秒内未通过健康确认，下次启动会自动回滚。</p>
+        <p class="ota-hint">应用后服务会自动重启，期间播放会短暂中断（通常数秒）。重启并监听成功后约 20 秒记为生效；期间再次重启不会回滚，只有新版本启动失败才会自动还原。</p>
       </section>
 
       <section class="ota-card">
         <div class="ota-card-head"><h2>更新线路</h2><span class="ota-mini">自动择优</span></div>
         <div class="ota-choice" id="otaLineGroup" role="radiogroup" aria-label="更新线路">
-          <button class="ota-choice-item" type="button" data-line="auto" role="radio" aria-checked="false"><b>自动优选</b><span>优先 GitHub，失败自动尝试镜像</span></button>
-          <button class="ota-choice-item" type="button" data-line="github" role="radio" aria-checked="false"><b>GitHub 直连</b><span>只走 GitHub Releases</span></button>
-          <button class="ota-choice-item" type="button" data-line="mirror" role="radio" aria-checked="false"><b>镜像加速</b><span>只走 UPDATE_MIRROR_URL 镜像</span></button>
+          <button class="ota-choice-item" type="button" data-line="auto" role="radio" aria-checked="false"><b>自动优选</b><span>GitHub 优先，失败后回退镜像加速</span></button>
+          <button class="ota-choice-item" type="button" data-line="github" role="radio" aria-checked="false"><b>GitHub 直连</b><span>只走 GitHub 官方，不使用代理</span></button>
+          <button class="ota-choice-item" type="button" data-line="mirror" role="radio" aria-checked="false"><b>镜像加速</b><span>只走自建镜像；未配置时用内置公共镜像</span></button>
         </div>
-        <p id="otaLineNote" class="ota-hint">镜像未配置时，「镜像加速」不可用。</p>
+        <p id="otaLineNote" class="ota-hint">正在读取线路配置…</p>
       </section>
 
       <section class="ota-card">
@@ -266,7 +266,7 @@
         <div class="ota-safety">
           <div><b>完整性</b><span>SHA-256 校验补丁包与每个文件</span></div>
           <div><b>路径白名单</b><span>只允许 web/ 与 server/ 运行文件，拒绝目录穿越</span></div>
-          <div><b>失败回滚</b><span>重启后 20 秒健康确认，失败自动还原</span></div>
+          <div><b>失败回滚</b><span>启动失败才自动还原，生效前后再次重启都不丢补丁</span></div>
           <div><b>出厂基线</b><span id="otaFactoryState">—</span></div>
         </div>
         <div id="otaHistory" class="ota-history"></div>

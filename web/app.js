@@ -122,6 +122,17 @@
       if (changed) history.replaceState(history.state, '', u.pathname + u.search + u.hash);
     } catch (e) {}
   }
+  // 服务端整站口令（issue #26/#29）：页面刷新/新标签页导航带不上 Authorization 头，
+  // 口令只存 localStorage 时服务端只看到「没口令」，每次刷新都会退回登录页。
+  // 这里同步写一份 cookie 供「页面文档」鉴权；接口仍只认 Authorization 头。清除口令时一起删。
+  var ACCESS_COOKIE = 'hg_access';
+  function syncAccessCookie(v) {
+    try {
+      var secure = location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie = ACCESS_COOKIE + '=' + (v ? encodeURIComponent(v) : '') +
+        '; Path=/; Max-Age=' + (v ? 31536000 : 0) + '; SameSite=Lax' + secure;
+    } catch (e) {}
+  }
   function readToken() {
     if (tokenCache !== null) return tokenCache;
     var qs = new URLSearchParams(location.search);
@@ -129,10 +140,13 @@
     if (fromQuery) {
       tokenCache = fromQuery;
       try { localStorage.setItem(TOKEN_KEY, fromQuery); } catch (e) {}
+      syncAccessCookie(fromQuery);
       stripTokenFromUrl();
       return tokenCache;
     }
     try { tokenCache = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { tokenCache = ''; }
+    // 每次整页加载都续期并修复缺失的 cookie（比如用户只清了站点数据的一部分）。
+    if (tokenCache) syncAccessCookie(tokenCache);
     return tokenCache;
   }
   // 给同源的媒体/流地址补上访问口令：<video>/<img>/hls.js 无法自定义请求头，只能走查询参数。
@@ -151,6 +165,7 @@
       if (tokenCache) localStorage.setItem(TOKEN_KEY, tokenCache);
       else localStorage.removeItem(TOKEN_KEY);
     } catch (e) {}
+    syncAccessCookie(tokenCache);
   }
   function clearAccessToken() { setAccessToken(''); }
   function headers(extra) {
@@ -1421,10 +1436,19 @@
     otaRenderChoices('otaLineGroup', 'data-line', st.line);
     var mirrorBtn = document.querySelector('#otaLineGroup [data-line="mirror"]');
     if (mirrorBtn) {
-      mirrorBtn.disabled = !st.mirror;
-      mirrorBtn.title = st.mirror ? '' : '服务端未配置 UPDATE_MIRROR_URL';
+      var mirrorUsable = !!(st.mirrorCustom || st.mirrorPublic || st.mirror);
+      mirrorBtn.disabled = !mirrorUsable;
+      mirrorBtn.title = mirrorUsable ? '' : '服务端未配置 UPDATE_MIRROR_URL，且关闭了内置公共镜像';
     }
-    $('otaLineNote').textContent = st.mirror ? '镜像已配置；自动优选会先走 GitHub，失败后尝试镜像。' : '镜像未配置时，「镜像加速」不可用。';
+    if (st.mirrorCustom) {
+      $('otaLineNote').textContent = st.mirrorPublic
+        ? '已配置自建镜像；含 {url} 时镜像加速可只走自建。不含 {url} 的模板只加速补丁下载，清单仍需官方可达；自动优选会先走 GitHub，失败后尝试自建镜像与内置公共镜像。'
+        : '已配置自建镜像；不含 {url} 的模板只加速补丁下载，清单仍需官方可达。自动优选会先走 GitHub，失败后尝试自建镜像。';
+    } else if (st.mirrorPublic) {
+      $('otaLineNote').textContent = '未配置自建镜像；「镜像加速」只走内置公共镜像（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com）。自动优选仅在 GitHub 失败后尝试它们。';
+    } else {
+      $('otaLineNote').textContent = '镜像未配置且内置公共镜像已关闭，「镜像加速」不可用。';
+    }
     var interval = $('otaInterval');
     if (interval) {
       var want = String(st.checkIntervalMinutes || 360);
@@ -1460,13 +1484,13 @@
     } else if (job.phase === 'error') {
       otaSetNotice('上次更新失败：' + (job.error || st.lastError || '未知错误') + '。文件已按备份还原，可重试或换线路。', 'err');
     } else if (st.pending) {
-      otaSetNotice('补丁 v' + st.pending.version + ' 已写入，等待重启确认。服务重启后 20 秒内健康即自动生效，否则下次启动回滚。');
+      otaSetNotice('补丁 v' + st.pending.version + ' 已写入，等待重启确认。服务重启并监听成功约 20 秒后记为生效；期间再次重启不会回滚，只有启动失败才会自动还原。');
     } else if (st.restartRequired) {
       otaSetNotice('补丁已写入，但当前禁用了自动重启（UPDATE_RESTART=0）。请手动重启容器或进程使更新生效。', 'warn');
     } else if (latest && latest.available) {
       otaSetNotice('发现新版本 v' + latest.version + '。应用会重启服务，通常中断数秒。');
     } else if (st.lastError) {
-      otaSetNotice('检查更新失败：' + st.lastError + '。可切换到镜像线路后重试。', 'warn');
+      otaSetNotice('检查更新失败：' + st.lastError + '。可重试、改用镜像线路，或设置 UPDATE_GITHUB_TOKEN 提高 GitHub 配额。', 'warn');
     } else {
       otaSetNotice('');
     }

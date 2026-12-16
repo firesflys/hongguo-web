@@ -173,8 +173,29 @@ server.listen(PORT, HOST, () => {
   }
   // 首轮探针等预热跑完再开始，避免和推荐池抓取抢上游配额。
   if (monitor) monitor.start({ initialDelayMs: 20000 });
-  // 监听成功后才开始健康计时：20 秒内进程没崩、/health 可用，才把补丁记为生效。
-  updater.ready();
+  // 监听成功即确认这次启动可用：
+  // - 新 bootstrap（commitsReadyAt）：ready() 先把 readyAt 落盘（之后重启不回滚），观察窗口到期记为生效；
+  // - 旧镜像（v0.17.2 及更早）的 bootstrap 不认识 readyAt：它仍是"观察窗口内再重启就回滚"的旧逻辑。
+  //   这里调用旧 updater 公开的 markHealthy() 在监听成功当下确认生效，让修复能随运行层补丁一次到位，
+  //   不必等用户重新拉取镜像；旧版 ready() 随后看到没有 pending 会直接返回。
+  if (updater.commitsReadyAt) {
+    updater.ready();
+  } else {
+    try {
+      if (updater.status().pending) {
+        updater.markHealthy();
+        console.log(JSON.stringify({ event: "ota_legacy_ready_committed", version: updater.effectiveVersion() }));
+        // 旧 updater 的 markHealthy 不会重算 lastCheck.latest.available；监听后强制复查一次（刚联网下载过补丁），
+        // 避免运行的是新版本、界面却仍提示可更新同一版本。失败不影响已确认的生效状态。
+        Promise.resolve()
+          .then(() => updater.check({ force: true }))
+          .catch((error) => console.error(JSON.stringify({ event: "ota_legacy_recheck_failed", message: String((error && error.message) || error) })));
+      }
+    } catch (error) {
+      console.error(JSON.stringify({ event: "ota_legacy_ready_failed", message: String((error && error.message) || error) }));
+    }
+    updater.ready();
+  }
   updater.startScheduler();
 });
 

@@ -88,18 +88,38 @@ function isPublicAsset(pathname) {
   return !!ext && PUBLIC_ASSET_EXT.has("." + ext[1].toLowerCase());
 }
 
-function tokenMatches(req, token, url) {
+// 访问口令 cookie（issue #26/#29）：页面刷新/新标签页导航带不上 Authorization 头，
+// 只存 localStorage 时服务端只看到「没口令」，每次刷新都会退回登录页。
+// 前端拿到口令后同步写一份到 cookie；服务端只认它作为「页面文档」的凭据，
+// /api/* 仍只收 Authorization 头或 ?at=，跨站表单不能借 cookie 顺带调用接口。
+const ACCESS_COOKIE = "hg_access";
+function cookieToken(req) {
+  const raw = String(req.headers.cookie || "");
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== ACCESS_COOKIE) continue;
+    try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch { return ""; }
+  }
+  return "";
+}
+function tokenEquals(value, token) {
   const expected = Buffer.from("Bearer " + token);
+  const actual = Buffer.from(value);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+function tokenMatches(req, token, url) {
   const candidates = [req.headers.authorization || ""];
   // 查询参数鉴权只为「浏览器媒体请求带不了自定义头」这条路径存在：
   // at 是前端自己的参数名，token 仅作老链接兼容（两者都不再被当作上游 token 转发）。
   const queryToken = url && (url.searchParams.get("at") || url.searchParams.get("token"));
   if (queryToken) candidates.push("Bearer " + queryToken);
   // 定长比较，避免按响应时间猜口令。
-  return candidates.some((value) => {
-    const actual = Buffer.from(value);
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
-  });
+  return candidates.some((value) => tokenEquals(value, token));
+}
+function pageCookieMatches(req, token) {
+  const value = cookieToken(req);
+  return !!value && tokenEquals("Bearer " + value, token);
 }
 
 // 设了 TOKEN 时，未带口令的浏览器请求连页面本身都不给：否则陌生人能拿到界面外壳，
@@ -123,6 +143,19 @@ function sendLoginPage(req, res, url) {
     '<form method="get" action="/"><input name="at" type="password" autocomplete="current-password" ' +
     'autofocus placeholder="访问口令" aria-label="访问口令"><button type="submit">进入</button></form>' +
     (wrong ? '<p class="err">口令不正确，请重试。</p>' : "") +
+    // issue #29：多个标签页同时停在登录页时，其中一个登录成功后，其余页面在切回/收到
+    // storage 事件时探一下文档还能不能拿到（口令 cookie 已随浏览器共享），能就自动重载，
+    // 不再让用户逐个标签页重复输入口令。探不到就保持原样，不会循环刷新。
+    '<script>(function(){' +
+    'var busy=false;' +
+    'function check(){if(busy||document.visibilityState==="hidden")return;busy=true;' +
+    'fetch("/",{cache:"no-store",credentials:"same-origin"}).then(function(r){' +
+    'if(r.ok){location.reload();return;}busy=false;' +
+    '}).catch(function(){busy=false;});}' +
+    'document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible")check();});' +
+    'window.addEventListener("focus",check);' +
+    'window.addEventListener("storage",check);' +
+    '})();</script>' +
     '</main></body></html>';
   const buf = Buffer.from(body);
   res.writeHead(401, {
@@ -645,9 +678,12 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     // 静态资源（isPublicAsset：css/js/图标/字体/webmanifest）放行。
     // 未带口令的 GET 给一张登录页，而不是让陌生人拿到界面外壳再一路 401。
     // TOKEN_REQUIRED 是独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
-    if (token && url.pathname !== "/health" && !isPublicAsset(url.pathname) && !tokenMatches(req, token, url)) {
+    // 页面文档导航额外接受前端同步的 cookie（见 ACCESS_COOKIE）；API 一律不认 cookie。
+    const isPageRequest = !url.pathname.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD");
+    const authed = tokenMatches(req, token, url) || (isPageRequest && pageCookieMatches(req, token));
+    if (token && url.pathname !== "/health" && !isPublicAsset(url.pathname) && !authed) {
       // 已经出示口令但不对：按 IP 限流，避免登录页被拿来暴力猜口令；没出示过的正常放行去拿登录页。
-      if (url.searchParams.get("at") || url.searchParams.get("token") || req.headers.authorization) rateLimit(req);
+      if (url.searchParams.get("at") || url.searchParams.get("token") || req.headers.authorization || cookieToken(req)) rateLimit(req);
       if (url.pathname.startsWith("/api/") || !["GET", "HEAD"].includes(req.method)) {
         throw fail("TOKEN_REQUIRED", "服务访问口令不正确");
       }
